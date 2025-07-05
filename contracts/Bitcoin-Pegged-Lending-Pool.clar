@@ -6,6 +6,12 @@
 (define-constant ERR_LOAN_HEALTHY (err u104))
 (define-constant ERR_INVALID_AMOUNT (err u105))
 (define-constant ERR_POOL_INSUFFICIENT (err u106))
+(define-constant WARNING_THRESHOLD u130)
+(define-constant CRITICAL_THRESHOLD u125)
+(define-constant MAX_TRACKED_LOANS u50)
+
+(define-data-var alert-counter uint u0)
+(define-data-var liquidation-queue-size uint u0)
 
 (define-constant COLLATERAL_RATIO u150)
 (define-constant LIQUIDATION_THRESHOLD u120)
@@ -250,4 +256,134 @@
 
 (define-read-only (calculate-max-borrow (collateral-amount uint))
   (/ (* collateral-amount (var-get btc-price)) COLLATERAL_RATIO)
+)
+
+
+(define-map loan-alerts
+  { loan-id: uint }
+  {
+    alert-level: uint,
+    last-check: uint,
+    health-ratio: uint
+  }
+)
+
+(define-map liquidation-queue
+  { position: uint }
+  { loan-id: uint }
+)
+
+(define-map alert-registry
+  { alert-id: uint }
+  {
+    loan-id: uint,
+    borrower: principal,
+    alert-type: uint,
+    triggered-at: uint
+  }
+)
+
+(define-public (register-loan-monitoring (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+    (health-ratio (unwrap! (get-loan-health loan-id) ERR_LOAN_NOT_FOUND))
+  )
+    (asserts! (get is-active loan) ERR_LOAN_NOT_FOUND)
+    (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+    
+    (map-set loan-alerts
+      { loan-id: loan-id }
+      {
+        alert-level: u0,
+        last-check: stacks-block-height,
+        health-ratio: health-ratio
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-loan-alerts (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+    (health-ratio (unwrap! (get-loan-health loan-id) ERR_LOAN_NOT_FOUND))
+    (current-alert (map-get? loan-alerts { loan-id: loan-id }))
+  )
+    (begin
+      (asserts! (get is-active loan) ERR_LOAN_NOT_FOUND)
+      
+      (let (
+        (new-alert-level (if (< health-ratio CRITICAL_THRESHOLD) 
+                           u2 
+                           (if (< health-ratio WARNING_THRESHOLD) u1 u0)))
+        (alert-id (var-get alert-counter))
+      )
+        (let (
+          (alert-result (if (> new-alert-level u0)
+            (begin
+              (map-set alert-registry
+                { alert-id: alert-id }
+                {
+                  loan-id: loan-id,
+                  borrower: (get borrower loan),
+                  alert-type: new-alert-level,
+                  triggered-at: stacks-block-height
+                }
+              )
+              (var-set alert-counter (+ alert-id u1))
+              (if (is-eq new-alert-level u2)
+                (add-to-liquidation-queue loan-id)
+                (ok true)
+              )
+            )
+            (ok true)
+          ))
+        )
+          (map-set loan-alerts
+            { loan-id: loan-id }
+            {
+              alert-level: new-alert-level,
+              last-check: stacks-block-height,
+              health-ratio: health-ratio
+            }
+          )
+          (ok true)
+        )
+      )
+    )
+  )
+)
+
+(define-private (add-to-liquidation-queue (loan-id uint))
+  (let (
+    (queue-position (var-get liquidation-queue-size))
+  )
+    (if (< queue-position MAX_TRACKED_LOANS)
+      (begin
+        (map-set liquidation-queue
+          { position: queue-position }
+          { loan-id: loan-id }
+        )
+        (var-set liquidation-queue-size (+ queue-position u1))
+        (ok true)
+      )
+      (ok false)
+    )
+  )
+)
+
+(define-read-only (get-loan-alert (loan-id uint))
+  (map-get? loan-alerts { loan-id: loan-id })
+)
+
+(define-read-only (get-liquidation-candidates)
+  (var-get liquidation-queue-size)
+)
+
+(define-read-only (get-alert-details (alert-id uint))
+  (map-get? alert-registry { alert-id: alert-id })
+)
+
+(define-read-only (get-liquidation-queue-item (position uint))
+  (map-get? liquidation-queue { position: position })
 )
