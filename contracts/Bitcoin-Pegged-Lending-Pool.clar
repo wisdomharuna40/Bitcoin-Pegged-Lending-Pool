@@ -10,6 +10,12 @@
 (define-constant CRITICAL_THRESHOLD u125)
 (define-constant MAX_TRACKED_LOANS u50)
 
+(define-constant EXTENSION_FEE_RATE u3)
+(define-constant EXTENSION_DURATION u1440)
+(define-constant MAX_EXTENSIONS u3)
+(define-constant ERR_EXTENSION_LIMIT (err u107))
+(define-constant ERR_EXTENSION_FEE (err u108))
+
 (define-data-var alert-counter uint u0)
 (define-data-var liquidation-queue-size uint u0)
 
@@ -386,4 +392,77 @@
 
 (define-read-only (get-liquidation-queue-item (position uint))
   (map-get? liquidation-queue { position: position })
+)
+
+
+(define-map loan-extensions
+  { loan-id: uint }
+  {
+    extensions-used: uint,
+    last-extension: uint,
+    total-extension-fees: uint
+  }
+)
+
+(define-public (extend-loan (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+    (extension-data (get-loan-extension-data loan-id))
+    (extension-fee (calculate-extension-fee loan-id))
+    (extensions-used (get extensions-used extension-data))
+  )
+    (asserts! (get is-active loan) ERR_LOAN_NOT_FOUND)
+    (asserts! (is-eq (get borrower loan) tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (< extensions-used MAX_EXTENSIONS) ERR_EXTENSION_LIMIT)
+    (asserts! (> extension-fee u0) ERR_EXTENSION_FEE)
+    
+    (try! (stx-transfer? extension-fee tx-sender (as-contract tx-sender)))
+    
+    (map-set loan-extensions
+      { loan-id: loan-id }
+      {
+        extensions-used: (+ extensions-used u1),
+        last-extension: stacks-block-height,
+        total-extension-fees: (+ (get total-extension-fees extension-data) extension-fee)
+      }
+    )
+    
+    (var-set total-pool-balance (+ (var-get total-pool-balance) extension-fee))
+    (ok true)
+  )
+)
+
+(define-private (calculate-extension-fee (loan-id uint))
+  (match (map-get? loans { loan-id: loan-id })
+    loan (let (
+      (borrowed-amount (get borrowed-amount loan))
+      (base-fee (/ (* borrowed-amount EXTENSION_FEE_RATE) u100))
+    )
+      base-fee
+    )
+    u0
+  )
+)
+
+(define-private (get-loan-extension-data (loan-id uint))
+  (default-to 
+    { extensions-used: u0, last-extension: u0, total-extension-fees: u0 }
+    (map-get? loan-extensions { loan-id: loan-id })
+  )
+)
+
+(define-read-only (get-extension-info (loan-id uint))
+  (map-get? loan-extensions { loan-id: loan-id })
+)
+
+(define-read-only (can-extend-loan (loan-id uint))
+  (let (
+    (extension-data (get-loan-extension-data loan-id))
+  )
+    (< (get extensions-used extension-data) MAX_EXTENSIONS)
+  )
+)
+
+(define-read-only (get-extension-fee (loan-id uint))
+  (calculate-extension-fee loan-id)
 )
